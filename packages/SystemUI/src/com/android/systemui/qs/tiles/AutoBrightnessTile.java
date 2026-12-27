@@ -132,6 +132,6 @@ public class AutoBrightnessTile extends QSTileImpl<BooleanState> {
 
     @Override
     public int getMetricsCategory() {
-        return MetricsEvent.CUSTOM;
+        return MetricsEvent.VIEW_UNKNOWN;
     }
 }
