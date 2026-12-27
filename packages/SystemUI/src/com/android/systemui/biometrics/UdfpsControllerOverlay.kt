@@ -328,6 +328,11 @@ constructor(
         }
     }
 
+    /** Show or hide the pre-attached framework dim layer (active only on finger down). */
+    fun setDimActive(active: Boolean) {
+        udfpsHelper?.setDimActive(active)
+    }
+
     /** Hide the overlay or return false and do nothing if it is already hidden. */
     fun hide(): Boolean {
         val wasShowing = isShowing

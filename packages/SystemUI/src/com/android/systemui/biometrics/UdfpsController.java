@@ -919,6 +919,9 @@ public class UdfpsController implements DozeReceiver, Dumpable {
     }
 
     private void unconfigureDisplay(View view) {
+        if (mOverlay != null) {
+            mOverlay.setDimActive(false);
+        }
         if (!isOptical() || !(view instanceof UdfpsTouchOverlay udfpsView)) {
             return;
         }
@@ -1125,6 +1128,9 @@ public class UdfpsController implements DozeReceiver, Dumpable {
             mDeviceEntryFaceAuthInteractor.onUdfpsSensorTouched();
         }
         mOnFingerDown = true;
+        if (isOptical()) {
+            mOverlay.setDimActive(true);
+        }
         mFingerprintManager.onPointerDown(requestId, mSensorProps.sensorId, pointerId, x, y,
                 minor, major, orientation, time, gestureStart, isAod);
         Trace.endAsyncSection("UdfpsController.e2e.onPointerDown", 0);

@@ -16,7 +16,6 @@
 
 package com.android.systemui.biometrics
 
-import android.animation.ValueAnimator
 import android.annotation.UiThread
 import android.content.Context
 import android.graphics.Color
@@ -53,6 +52,7 @@ class UdfpsHelper(
     private val brightnessMirrorShowingInteractor: BrightnessMirrorShowingInteractor,
     private var view: View = View(context).apply {
         setBackgroundColor(Color.BLACK)
+        alpha = 1.0f
         visibility = View.GONE
     }
 ) {
@@ -73,8 +73,11 @@ class UdfpsHelper(
         }
     val maxPanelBrightness: Int = brightnessAlphaMap.keys.max()
 
+    private var isDimLayerAttached = false
+    private var isDimActive = false
+
     private val dimLayoutParams = WindowManager.LayoutParams(
-        WindowManager.LayoutParams.TYPE_NAVIGATION_BAR_PANEL,
+        WindowManager.LayoutParams.TYPE_STATUS_BAR_SUB_PANEL,
         0 /* flags are set in computeLayoutParams() */,
         PixelFormat.TRANSPARENT
     ).apply {
@@ -84,33 +87,23 @@ class UdfpsHelper(
         layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         flags = Utils.FINGERPRINT_OVERLAY_LAYOUT_PARAM_FLAGS or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        privateFlags = WindowManager.LayoutParams.PRIVATE_FLAG_TRUSTED_OVERLAY or
-                WindowManager.LayoutParams.PRIVATE_FLAG_IS_ROUNDED_CORNERS_OVERLAY
+        privateFlags = WindowManager.LayoutParams.PRIVATE_FLAG_TRUSTED_OVERLAY
         // Avoid announcing window title
         accessibilityTitle = " "
         inputFeatures = WindowManager.LayoutParams.INPUT_FEATURE_SPY
-    }
-
-    private val alphaAnimator = ValueAnimator().apply {
-        duration = 800L
-        addUpdateListener { animator ->
-            view.alpha = animator.animatedValue as Float
-            dimLayoutParams.alpha = animator.animatedValue as Float
-            try {
-                windowManager.updateViewLayout(view, dimLayoutParams)
-            } catch (e: IllegalArgumentException) {
-                Log.e(TAG, "View not attached to WindowManager", e)
-            }
-        }
     }
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
 
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId == Display.DEFAULT_DISPLAY) {
+            if (displayId == Display.DEFAULT_DISPLAY && isDimLayerAttached && isDimActive) {
                 brightnessToAlpha()
-                windowManager.updateViewLayout(view, dimLayoutParams)
+                try {
+                    windowManager.updateViewLayout(view, dimLayoutParams)
+                } catch (e: IllegalArgumentException) {
+                    Log.e(TAG, "View not attached to WindowManager", e)
+                }
             }
         }
 
@@ -157,15 +150,24 @@ class UdfpsHelper(
 
         Log.i(TAG, "Adjusted Brightness: $adjustedBrightness, Alpha: $targetAlpha")
 
-        alphaAnimator.setFloatValues(view.alpha, targetAlpha)
-        // Set the dim for both the view and the layout
-        view.alpha = targetAlpha
+        // Apply targetAlpha only on WindowManager.LayoutParams (keep view.alpha = 1.0f)
+        // so SurfaceFlinger does not square the opacity (targetAlpha * targetAlpha).
+        view.alpha = 1.0f
         dimLayoutParams.alpha = targetAlpha
     }
 
     fun addDimLayer() {
-        brightnessToAlpha()
+        if (isDimLayerAttached || view.isAttachedToWindow) {
+            return
+        }
+        // Pre-attach hidden under the UDFPS touch overlay so Z-order stays below
+        // the illumination dot with zero WM attach latency when finger touches down.
+        isDimActive = false
+        view.visibility = View.GONE
+        view.alpha = 1.0f
+        dimLayoutParams.alpha = 0f
         windowManager.addView(view, dimLayoutParams)
+        isDimLayerAttached = true
         displayManager.registerDisplayListener(
             displayListener,
             null,
@@ -173,44 +175,54 @@ class UdfpsHelper(
         )
     }
 
+    fun setDimActive(active: Boolean) {
+        if (isDimActive == active) {
+            return
+        }
+        isDimActive = active
+        if (!isDimLayerAttached && !view.isAttachedToWindow) {
+            return
+        }
+        if (active) {
+            brightnessToAlpha()
+            view.visibility = View.VISIBLE
+        } else {
+            view.visibility = View.GONE
+            dimLayoutParams.alpha = 0f
+        }
+        try {
+            windowManager.updateViewLayout(view, dimLayoutParams)
+        } catch (e: IllegalArgumentException) {
+            Log.e(TAG, "Failed to update dim layer visibility=$active", e)
+        }
+    }
+
     fun removeDimLayer() {
-        windowManager.removeView(view)
+        isDimActive = false
         displayManager.unregisterDisplayListener(displayListener)
+        if (!isDimLayerAttached && !view.isAttachedToWindow) {
+            return
+        }
+        isDimLayerAttached = false
+        try {
+            windowManager.removeViewImmediate(view)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Dim layer already removed", e)
+        }
     }
 
     init {
         view.repeatWhenAttached {
             repeatOnLifecycle(Lifecycle.State.CREATED) {
                 listenForBrightnessMirror(this)
-
-                if (isKeyguard) {
-                    listenForShadeTouchability(this)
-                }
             }
-        }
-
-        if (!isKeyguard) {
-            view.isVisible = true
         }
     }
 
     private suspend fun listenForBrightnessMirror(scope: CoroutineScope): Job {
         return scope.launch {
             brightnessMirrorShowingInteractor.isShowing.collect {
-                view.isVisible = !it
-            }
-        }
-    }
-
-    private suspend fun listenForShadeTouchability(scope: CoroutineScope): Job {
-        return scope.launch {
-            shadeInteractor.isShadeTouchable.collect {
-                view.isVisible = it
-                if (view.isVisible) {
-                    brightnessToAlpha()
-                    alphaAnimator.cancel()
-                    alphaAnimator.start()
-                }
+                view.isVisible = isDimActive && !it
             }
         }
     }
