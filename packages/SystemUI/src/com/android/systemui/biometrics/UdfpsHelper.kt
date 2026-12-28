@@ -77,9 +77,9 @@ class UdfpsHelper(
     private var isDimActive = false
 
     private val dimLayoutParams = WindowManager.LayoutParams(
-        WindowManager.LayoutParams.TYPE_STATUS_BAR_SUB_PANEL,
+        WindowManager.LayoutParams.TYPE_NAVIGATION_BAR_PANEL,
         0 /* flags are set in computeLayoutParams() */,
-        PixelFormat.TRANSPARENT
+        PixelFormat.TRANSLUCENT
     ).apply {
         title = "Dim Layer for UDFPS"
         fitInsetsTypes = 0
@@ -160,12 +160,12 @@ class UdfpsHelper(
         if (isDimLayerAttached || view.isAttachedToWindow) {
             return
         }
-        // Pre-attach hidden under the UDFPS touch overlay so Z-order stays below
-        // the illumination dot with zero WM attach latency when finger touches down.
-        isDimActive = false
-        view.visibility = View.GONE
-        view.alpha = 1.0f
-        dimLayoutParams.alpha = 0f
+        // Keep the framework dim layer active for the lifetime of the UDFPS
+        // overlay so stock-style dimlayer_hbm stays at steady-state HBM behind
+        // the dim overlay with zero touch-down flash or HBM ramp-up lag.
+        isDimActive = true
+        brightnessToAlpha()
+        view.visibility = View.VISIBLE
         windowManager.addView(view, dimLayoutParams)
         isDimLayerAttached = true
         displayManager.registerDisplayListener(
@@ -176,24 +176,18 @@ class UdfpsHelper(
     }
 
     fun setDimActive(active: Boolean) {
-        if (isDimActive == active) {
-            return
-        }
-        isDimActive = active
         if (!isDimLayerAttached && !view.isAttachedToWindow) {
             return
         }
         if (active) {
+            isDimActive = true
             brightnessToAlpha()
             view.visibility = View.VISIBLE
-        } else {
-            view.visibility = View.GONE
-            dimLayoutParams.alpha = 0f
-        }
-        try {
-            windowManager.updateViewLayout(view, dimLayoutParams)
-        } catch (e: IllegalArgumentException) {
-            Log.e(TAG, "Failed to update dim layer visibility=$active", e)
+            try {
+                windowManager.updateViewLayout(view, dimLayoutParams)
+            } catch (e: IllegalArgumentException) {
+                Log.e(TAG, "Failed to update dim layer visibility=$active", e)
+            }
         }
     }
 
