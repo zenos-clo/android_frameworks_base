@@ -16,12 +16,7 @@
 
 package android.security.trickystore;
 
-import android.app.ActivityManager;
-import android.app.IActivityManager;
-import android.os.RemoteException;
 import android.os.SystemClock;
-import android.security.keystore.KeyGenParameterSpec;
-import android.security.keystore.KeyProperties;
 import android.util.JsonReader;
 import android.util.Log;
 
@@ -31,13 +26,11 @@ import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.HashMap;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyPairGenerator;
-import java.security.KeyStore;
-import java.security.spec.ECGenParameterSpec;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * @hide
@@ -46,6 +39,21 @@ public class TrickyStoreService {
     private static final String TAG = "TrickyStoreService";
 
     private static TrickyStoreService sInstance;
+
+    /** Supplies the stored configuration. Only system_server sets one. */
+    public interface ConfigSource {
+        String getTargets();
+
+        String getKeyBox();
+
+        String getPatchLevels();
+    }
+
+    private static volatile ConfigSource sConfigSource;
+
+    public static void setConfigSource(ConfigSource source) {
+        sConfigSource = source;
+    }
 
     private static final class FetchResult {
         final boolean success;
@@ -83,17 +91,11 @@ public class TrickyStoreService {
     // Publish package policy atomically. An attestation cannot see half a refresh.
     private volatile Map<String, Mode> mPackageModes = Collections.emptyMap();
 
-    private volatile Boolean mTeeBroken = null;
-    // A "healthy" result is cached for the process lifetime; a "broken" one is
-    // re-checked after this long, so one transient keystore failure (early boot,
-    // exhausted RKP key pool) doesn't force GENERATE mode until the next reboot.
-    private static final long TEE_RECHECK_COOLDOWN_MS = 5L * 60 * 1000L;
-    private volatile long mTeeCheckedAtMs = 0L;
     private volatile long mLastRevocationCheckMs = 0L;
     private volatile long mLastTargetsRefreshMs = 0L;
     private static final long TARGETS_REFRESH_COOLDOWN_MS = 5_000L;
     // Most attestations call into keybox and patch configuration repeatedly. These
-    // cooldowns avoid synchronous ActivityManager Binder calls on every request.
+    // cooldowns avoid re-reading it on every request.
     // Explicit refreshKeyBox()/refreshPatchLevel() still bypass the cooldown.
     private static final long CONFIG_REFRESH_COOLDOWN_MS = 5_000L;
     private final Object mKeyboxRefreshLock = new Object();
@@ -195,26 +197,21 @@ public class TrickyStoreService {
         Log.i(TAG, "TrickyStoreService initialized");
     }
 
-    private FetchResult fetchFromAms(Fetcher fetcher) {
+    private FetchResult fetchConfig(Function<ConfigSource, String> getter) {
+        final ConfigSource source = sConfigSource;
+        if (source == null) {
+            return new FetchResult(false, null);
+        }
         try {
-            IActivityManager am = ActivityManager.getService();
-            if (am == null) {
-                Log.w(TAG, "ActivityManager not ready, retaining last trickystore configuration");
-                return new FetchResult(false, null);
-            }
-            return new FetchResult(true, fetcher.fetch(am));
+            return new FetchResult(true, getter.apply(source));
         } catch (Exception e) {
             Log.e(TAG, "Failed to fetch trickystore config; retaining existing values", e);
             return new FetchResult(false, null);
         }
     }
 
-    private interface Fetcher {
-        String fetch(IActivityManager am) throws RemoteException;
-    }
-
     public synchronized void refreshTargets() {
-        FetchResult fetched = fetchFromAms(am -> am.getSpoofTrickyStoreTarget());
+        FetchResult fetched = fetchConfig(ConfigSource::getTargets);
         if (!fetched.success) return;
         if (fetched.value == null || fetched.value.trim().isEmpty()) {
             mPackageModes = Collections.emptyMap();
@@ -296,7 +293,7 @@ public class TrickyStoreService {
     }
 
     private void refreshKeyBoxLocked() {
-        FetchResult fetched = fetchFromAms(am -> am.getSpoofTrickyStoreKeyBox());
+        FetchResult fetched = fetchConfig(ConfigSource::getKeyBox);
         if (!fetched.success) return;
         String raw = fetched.value;
         if (raw == null || raw.trim().isEmpty()) {
@@ -347,14 +344,29 @@ public class TrickyStoreService {
         }
     }
 
+    /** Handle leading BOM and zero-width markers before identifying XML or base64. */
+    private static String stripLeadingKeyboxMarkers(String text) {
+        int index = 0;
+        while (index < text.length()) {
+            char ch = text.charAt(index);
+            if (!Character.isWhitespace(ch) && ch != '\uFEFF' && ch != '\u200B'
+                    && ch != '\u200C' && ch != '\u200D' && ch != '\u2060') {
+                break;
+            }
+            index++;
+        }
+        return text.substring(index).trim();
+    }
+
     private String decodeKeybox(String payload) {
-        String trimmed = payload.trim();
+        String trimmed = stripLeadingKeyboxMarkers(payload);
         if (trimmed.startsWith("<")) {
             return trimmed;
         }
         try {
             byte[] decoded = Base64.getDecoder().decode(trimmed);
-            String asXml = new String(decoded, StandardCharsets.UTF_8).trim();
+            String asXml = stripLeadingKeyboxMarkers(
+                    new String(decoded, StandardCharsets.UTF_8));
             if (asXml.startsWith("<")) {
                 return asXml;
             }
@@ -371,7 +383,7 @@ public class TrickyStoreService {
     }
 
     private void refreshPatchLevelLocked() {
-        FetchResult fetched = fetchFromAms(am -> am.getSpoofTrickyStorePatch());
+        FetchResult fetched = fetchConfig(ConfigSource::getPatchLevels);
         if (!fetched.success) return;
         String content = fetched.value;
         if (content == null || content.trim().isEmpty()) {
@@ -424,31 +436,74 @@ public class TrickyStoreService {
         flushPatchSection(next, currentPackage, system, vendor, boot, all);
     }
 
-    private static String resolvePatchTemplate(String value) {
+    // YYYY-MM[-DD], where each component may be a placeholder or a fixed number.
+    private static final java.util.regex.Pattern PATCH_TEMPLATE = java.util.regex.Pattern
+            .compile("^(YYYY|\\d{4})-(MM|\\d{2})(?:-(DD|\\d{2}))?$");
+
+    /** Resolve date placeholders using UTC; preserve fixed dates and invalid values. */
+    public static String resolvePatchTemplate(String value) {
         if (value == null) return null;
-        java.util.regex.Matcher m = java.util.regex.Pattern
-            .compile("^YYYY-MM-(\\d{2})$").matcher(value.trim());
-        if (!m.matches()) return value;
-        String day = m.group(1);
-        java.util.Calendar cal = java.util.Calendar.getInstance(
-            java.util.TimeZone.getTimeZone("UTC"));
-        return String.format(java.util.Locale.US, "%04d-%02d-%s",
-            cal.get(java.util.Calendar.YEAR),
-            cal.get(java.util.Calendar.MONTH) + 1,
-            day);
+        String trimmed = value.trim();
+        java.util.Calendar now = java.util.Calendar.getInstance(
+                java.util.TimeZone.getTimeZone("UTC"));
+        int currentYear = now.get(java.util.Calendar.YEAR);
+        int currentMonth = now.get(java.util.Calendar.MONTH) + 1;
+        int currentDay = now.get(java.util.Calendar.DAY_OF_MONTH);
+        if ("today".equalsIgnoreCase(trimmed)) {
+            return String.format(java.util.Locale.US, "%04d-%02d-%02d",
+                    currentYear, currentMonth, currentDay);
+        }
+        java.util.regex.Matcher matcher = PATCH_TEMPLATE.matcher(trimmed);
+        if (!matcher.matches()) return trimmed;
+        boolean yearPlaceholder = "YYYY".equals(matcher.group(1));
+        boolean monthPlaceholder = "MM".equals(matcher.group(2));
+        boolean dayPlaceholder = "DD".equals(matcher.group(3));
+        if (!yearPlaceholder && !monthPlaceholder && !dayPlaceholder) return trimmed;
+
+        int year = yearPlaceholder ? currentYear : Integer.parseInt(matcher.group(1));
+        int month = monthPlaceholder ? currentMonth : Integer.parseInt(matcher.group(2));
+        if (year < 1 || year > 9999 || month < 1 || month > 12) return trimmed;
+        if (matcher.group(3) == null) {
+            return String.format(java.util.Locale.US, "%04d-%02d", year, month);
+        }
+        int day = dayPlaceholder ? currentDay : Integer.parseInt(matcher.group(3));
+        // Preserve a valid day across month transitions. Only templated dates clamp.
+        int maxDay = java.time.YearMonth.of(year, month).lengthOfMonth();
+        if (day < 1) return trimmed;
+        day = Math.min(day, maxDay);
+        return String.format(java.util.Locale.US, "%04d-%02d-%02d", year, month, day);
+    }
+
+    /** Parse checks can be used by Settings without storing anything locally. */
+    public static boolean isValidPatchValue(String value) {
+        if (value == null) return false;
+        String trimmed = value.trim();
+        if ("no".equalsIgnoreCase(trimmed) || "prop".equalsIgnoreCase(trimmed)) return true;
+        return AttestationUtils.isValidPatchLevel(resolvePatchTemplate(trimmed));
+    }
+
+    /** Reject invalid patch input before publishing a complete configuration snapshot. */
+    private static String resolveValidatedPatchValue(String value, String field, String pkg) {
+        if (value == null) return null;
+        if (!isValidPatchValue(value)) {
+            throw new IllegalArgumentException("Invalid " + field + " patch level for "
+                    + (pkg == null ? "global configuration" : "package " + pkg)
+                    + ": " + value);
+        }
+        return resolvePatchTemplate(value);
     }
 
     private void flushPatchSection(PatchConfigBuilder next,
             String pkg, String system, String vendor, String boot, String all) {
         if (system == null && vendor == null && boot == null && all == null) return;
-        String resolvedAll    = resolvePatchTemplate(all);
-        String resolvedSystem = resolvePatchTemplate(system);
-        String resolvedVendor = resolvePatchTemplate(vendor);
-        String resolvedBoot   = resolvePatchTemplate(boot);
+        String resolvedAll = resolveValidatedPatchValue(all, "all", pkg);
+        String resolvedSystem = resolveValidatedPatchValue(system, "system", pkg);
+        String resolvedVendor = resolveValidatedPatchValue(vendor, "vendor", pkg);
+        String resolvedBoot = resolveValidatedPatchValue(boot, "boot", pkg);
         CustomPatchLevel level = new CustomPatchLevel(
             resolvedSystem != null ? resolvedSystem : resolvedAll,
             resolvedVendor != null ? resolvedVendor : resolvedAll,
-            resolvedBoot   != null ? resolvedBoot   : resolvedAll,
+            resolvedBoot != null ? resolvedBoot : resolvedAll,
             resolvedAll
         );
         if (pkg == null) {
@@ -496,23 +551,6 @@ public class TrickyStoreService {
             reader.endObject();
         }
         flushPatchSection(next, null, system, vendor, boot, all);
-    }
-
-    private boolean isTeeStatusFresh() {
-        Boolean cached = mTeeBroken;
-        return cached != null && (!cached
-                || System.currentTimeMillis() - mTeeCheckedAtMs < TEE_RECHECK_COOLDOWN_MS);
-    }
-
-    private void ensureTeeStatus() {
-        if (isTeeStatusFresh()) return;
-        synchronized (this) {
-            if (isTeeStatusFresh()) return;
-            boolean broken = checkTeeBroken();
-            mTeeBroken = broken;
-            mTeeCheckedAtMs = System.currentTimeMillis();
-            AttestationUtils.setTeeBroken(broken);
-        }
     }
 
     private void checkKeyboxRevocation(String xml) {
@@ -640,65 +678,14 @@ public class TrickyStoreService {
         return serials;
     }
 
-    private boolean checkTeeBroken() {
-        final String alias = "TrickyStoreTeeCheck";
-        KeyStore ks = null;
-        try {
-            ks = KeyStore.getInstance("AndroidKeyStore");
-            ks.load(null);
-            if (ks.containsAlias(alias)) ks.deleteEntry(alias);
-
-            KeyPairGenerator kpg = KeyPairGenerator.getInstance(
-                    KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
-            KeyGenParameterSpec.Builder builder = new KeyGenParameterSpec.Builder(
-                    alias, KeyProperties.PURPOSE_SIGN)
-                    .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
-                    .setDigests(KeyProperties.DIGEST_SHA256)
-                    .setAttestationChallenge(new byte[16]);
-            kpg.initialize(builder.build());
-            kpg.generateKeyPair();
-            Log.i(TAG, "Attested key generation probe successful");
-            return false;
-        } catch (Exception e) {
-            // A failed probe is not proof of a damaged TEE. Unsupported attestation
-            // or unavailable provisioning may produce the same failure.
-            Log.w(TAG, "Attested key generation probe unavailable", e);
-            return true;
-        } finally {
-            if (ks != null) {
-                try {
-                    if (ks.containsAlias(alias)) ks.deleteEntry(alias);
-                } catch (Exception e) {
-                    Log.w(TAG, "Failed to delete temporary TEE check alias", e);
-                }
-            }
-        }
-    }
-
-    public boolean needHack(int callingUid, String[] packages) {
+    /** True if any of {@code packages} is a non-SKIP target. */
+    public boolean isAttestationTarget(int callingUid, String[] packages) {
         if (packages == null) return false;
         maybeRefreshTargets();
         for (String pkg : packages) {
             if (XPOSED_PACKAGES.contains(pkg)) continue;
             Mode mode = mPackageModes.get(pkg);
-            if (mode == Mode.SKIP) continue;
-            if (mode == Mode.LEAF_HACK) return true;
-            // Only AUTO needs to know the TEE state. Probing it costs a real
-            // attested key generation, so don't do it for untargeted apps.
-            if (mode == Mode.AUTO && !isTeeBroken()) return true;
-        }
-        return false;
-    }
-
-    public boolean needGenerate(int callingUid, String[] packages) {
-        if (packages == null) return false;
-        maybeRefreshTargets();
-        for (String pkg : packages) {
-            if (XPOSED_PACKAGES.contains(pkg)) continue;
-            Mode mode = mPackageModes.get(pkg);
-            if (mode == Mode.SKIP) continue;
-            if (mode == Mode.GENERATE) return true;
-            if (mode == Mode.AUTO && isTeeBroken()) return true;
+            if (mode != null && mode != Mode.SKIP) return true;
         }
         return false;
     }
@@ -786,15 +773,7 @@ public class TrickyStoreService {
     }
 
     public boolean hasKeyboxes() {
+        maybeRefreshKeyBox();
         return mKeyBoxManager.hasKeyboxes();
-    }
-
-    /**
-     * Returns whether the TEE is broken, forcing the check if it hasn't run yet.
-     * Safe to call from any thread; the underlying check is synchronized.
-     */
-    public boolean isTeeBroken() {
-        ensureTeeStatus();
-        return Boolean.TRUE.equals(mTeeBroken);
     }
 }

@@ -190,6 +190,11 @@ public final class PlayIntegritySpoofService {
     private volatile boolean mSpoofPhotos = false;
     private volatile boolean mDebug = false;
 
+    /** Build fields that have a *_FOR_ATTESTATION twin read by KeyMint attestation. */
+    private static final String[] ATTESTATION_ID_KEYS = {
+        "MANUFACTURER", "BRAND", "DEVICE", "PRODUCT", "MODEL"
+    };
+
     private final Map<String, String> mBuildFields = new ConcurrentHashMap<>();
     private final Map<String, String> mSystemProps = new ConcurrentHashMap<>();
 
@@ -210,6 +215,11 @@ public final class PlayIntegritySpoofService {
             sInstance = new PlayIntegritySpoofService();
         }
         return sInstance;
+    }
+
+    /** Drops the loaded config so the next use in this process reads the current one. */
+    public static synchronized void invalidate() {
+        sInstance = null;
     }
 
     private static boolean canLoadNow() {
@@ -287,6 +297,16 @@ public final class PlayIntegritySpoofService {
             String fingerprint = mBuildFields.get("FINGERPRINT");
             if (fingerprint != null && !fingerprint.isEmpty()) {
                 expandFingerprint(fingerprint);
+            }
+
+            mBuildFields.put("DEVICE_INITIAL_SDK_INT",
+                    resolveDeviceInitialSdk(mBuildFields.get("DEVICE"), mDeviceInitialSdkInt));
+
+            for (String key : ATTESTATION_ID_KEYS) {
+                String value = mBuildFields.get(key);
+                if (value != null && !value.isEmpty()) {
+                    mBuildFields.put(key + "_FOR_ATTESTATION", value);
+                }
             }
 
             if (mBuildFields.isEmpty() && mSystemProps.isEmpty()) {
@@ -422,10 +442,35 @@ public final class PlayIntegritySpoofService {
         };
         for (int i = 0; i < keys.length && i < parts.size(); i++) {
             String val = parts.get(i);
-            if (!val.isEmpty()) {
-                mBuildFields.put(keys[i], val);
+            if (val.isEmpty()) continue;
+            // A Canary fingerprint carries the literal "CANARY" where the Android
+            // release goes, which no app can read as a version. Keep a numeric
+            // release (ROM's own) instead.
+            if ("RELEASE".equals(keys[i])) {
+                val = releaseFromFingerprint(fingerprint);
+                if (val == null) continue;
+            }
+            mBuildFields.put(keys[i], val);
+        }
+    }
+
+    /**
+     * Android release to report for a fingerprint (brand/product/device:release/id/...).
+     * A Canary fingerprint carries the literal "CANARY" where the release goes, which no
+     * app can read as a version, so that case takes this ROM's own release instead. Null
+     * when there is neither.
+     */
+    private static String releaseFromFingerprint(String fingerprint) {
+        if (fingerprint != null) {
+            final int colon = fingerprint.indexOf(':');
+            final int slash = colon < 0 ? -1 : fingerprint.indexOf('/', colon + 1);
+            if (slash > colon + 1) {
+                final String release = fingerprint.substring(colon + 1, slash);
+                if (!"CANARY".equalsIgnoreCase(release)) return release;
             }
         }
+        final String own = Build.VERSION.RELEASE;
+        return (own == null || own.isEmpty()) ? null : own;
     }
     private static String resolveDeviceInitialSdk(String device, String configuredSdk) {
         if (configuredSdk != null && !configuredSdk.isEmpty()) {
@@ -453,12 +498,12 @@ public final class PlayIntegritySpoofService {
                 case "comet":
                     return "34";
                 case "tegu":
-                case "stallion":
                     return "35";
                 case "frankel":
                 case "blazer":
                 case "mustang":
                 case "rango":
+                case "stallion":
                     return "36";
                 case "cubs":
                 case "grizzly":
@@ -485,6 +530,12 @@ public final class PlayIntegritySpoofService {
         }
         ensureLoaded();
         return mConfigLoaded;
+    }
+
+    public String getSpoofedBuildField(String key) {
+        ensureLoaded();
+        if (!mConfigLoaded || key == null) return null;
+        return mBuildFields.get(key);
     }
 
     public boolean isGmsProcess(String dataDir) {
@@ -542,11 +593,11 @@ public final class PlayIntegritySpoofService {
 
         props.putIfAbsent("init.svc.adbd", "stopped");
         props.putIfAbsent("sys.usb.state", "mtp");
-        props.putIfAbsent("ro.board.first_api_level", "32");
 
         String initialSdk = resolveDeviceInitialSdk(
                 mBuildFields.get("DEVICE"), mDeviceInitialSdkInt);
         if (initialSdk != null && !initialSdk.isEmpty()) {
+            props.putIfAbsent("ro.board.first_api_level", initialSdk);
             props.putIfAbsent("ro.product.first_api_level", initialSdk);
         }
         putPropIfPresent(props, "ro.build.fingerprint", mBuildFields.get("FINGERPRINT"));
@@ -555,7 +606,18 @@ public final class PlayIntegritySpoofService {
         putPropIfPresent(props, "ro.product.name", mBuildFields.get("PRODUCT"));
         putPropIfPresent(props, "ro.product.brand", mBuildFields.get("BRAND"));
         putPropIfPresent(props, "ro.product.model", mBuildFields.get("MODEL"));
-        putPropIfPresent(props, "ro.build.version.security_patch", mBuildFields.get("SECURITY_PATCH"));
+        putPropIfPresent(props, "ro.product.manufacturer", mBuildFields.get("MANUFACTURER"));
+        putPropIfPresent(props, "ro.product.vendor.manufacturer", mBuildFields.get("MANUFACTURER"));
+        putPropIfPresent(props, "ro.product.vendor.brand", mBuildFields.get("BRAND"));
+        putPropIfPresent(props, "ro.product.vendor.device", mBuildFields.get("DEVICE"));
+        putPropIfPresent(props, "ro.product.vendor.name", mBuildFields.get("PRODUCT"));
+        putPropIfPresent(props, "ro.product.vendor.model", mBuildFields.get("MODEL"));
+        String securityPatch = mBuildFields.get("SECURITY_PATCH");
+        if (securityPatch != null) {
+            putPropIfPresent(props, "ro.build.version.security_patch", securityPatch);
+            putPropIfPresent(props, "ro.vendor.build.security_patch", securityPatch);
+            putPropIfPresent(props, "ro.system.build.security_patch", securityPatch);
+        }
 
         if (props.isEmpty()) return;
 
@@ -642,28 +704,45 @@ public final class PlayIntegritySpoofService {
             if (mDebug) Log.d(TAG, "Couldn't clear PackageInfoCache: " + e);
         }
 
-        try {
-            Field creatorsField = findField(Parcel.class, "mCreators");
-            creatorsField.setAccessible(true);
-            Map<?, ?> mCreators = (Map<?, ?>) creatorsField.get(null);
-            if (mCreators != null) mCreators.clear();
-            creatorsField.setAccessible(false);
-        } catch (Exception e) {
-            if (mDebug) Log.d(TAG, "Couldn't clear Parcel mCreators: " + e);
-        }
-
-        try {
-            Field creatorsField = findField(Parcel.class, "sPairedCreators");
-            creatorsField.setAccessible(true);
-            Map<?, ?> sPairedCreators = (Map<?, ?>) creatorsField.get(null);
-            if (sPairedCreators != null) sPairedCreators.clear();
-            creatorsField.setAccessible(false);
-        } catch (Exception e) {
-            if (mDebug) Log.d(TAG, "Couldn't clear Parcel sPairedCreators: " + e);
-        }
+        dropCachedPackageInfoCreator();
 
         mSignatureSpoofed = true;
         Log.i(TAG, "Signature spoofing enabled via Parcelable.Creator");
+    }
+
+    /**
+     * Drops the cached PackageInfo creator under Parcel's own lock. Clearing the outer
+     * maps unlocked races with Parcel caching a creator and NPEs in the other thread.
+     */
+    private void dropCachedPackageInfoCreator() {
+        final String name = PackageInfo.class.getName();
+        Map<?, ?> paired = null;
+        Map<?, ?> legacy = null;
+        try {
+            Field field = findField(Parcel.class, "sPairedCreators");
+            field.setAccessible(true);
+            paired = (Map<?, ?>) field.get(null);
+        } catch (Exception e) {
+            if (mDebug) Log.d(TAG, "Couldn't get Parcel sPairedCreators: " + e);
+        }
+        try {
+            Field field = findField(Parcel.class, "mCreators");
+            field.setAccessible(true);
+            legacy = (Map<?, ?>) field.get(null);
+        } catch (Exception e) {
+            if (mDebug) Log.d(TAG, "Couldn't get Parcel mCreators: " + e);
+        }
+        if (paired == null) return;
+        synchronized (paired) {
+            for (Object perLoader : paired.values()) {
+                if (perLoader instanceof Map) ((Map<?, ?>) perLoader).remove(name);
+            }
+            if (legacy != null) {
+                for (Object perLoader : legacy.values()) {
+                    if (perLoader instanceof Map) ((Map<?, ?>) perLoader).remove(name);
+                }
+            }
+        }
     }
 
     private Field findField(Class<?> clazz, String fieldName) throws NoSuchFieldException {
@@ -839,11 +918,12 @@ public final class PlayIntegritySpoofService {
                 return true;
             }
 
-            if (field.getType() != String.class) {
+            Object newValue = coerceFieldValue(field.getType(), value, fieldName);
+            if (newValue == null) {
                 return false;
             }
 
-            setStaticField(field, value);
+            setStaticField(field, newValue);
 
             if (mVerboseLogs > 0 || mDebug) {
                 Log.d(TAG + "/Java:" + logSuffix, "[" + fieldName + "]: " + oldValue + " -> " + value);
@@ -853,6 +933,22 @@ public final class PlayIntegritySpoofService {
             Log.e(TAG, "Failed to spoof " + fieldName + ": " + e);
             return false;
         }
+    }
+
+    private Object coerceFieldValue(Class<?> type, String value, String fieldName) {
+        if (type == String.class) return value;
+        try {
+            if (type == int.class) return Integer.parseInt(value);
+            if (type == long.class) return Long.parseLong(value);
+            if (type == boolean.class) return Boolean.parseBoolean(value);
+        } catch (NumberFormatException e) {
+            Log.w(TAG, "Couldn't convert '" + value + "' to " + type.getSimpleName()
+                    + " for " + fieldName);
+            return null;
+        }
+        if (mVerboseLogs > 1) Log.d(TAG, "Unsupported Build field type for "
+                + fieldName + ": " + type.getSimpleName());
+        return null;
     }
 
     private boolean hasField(Class<?> clazz, String fieldName) {

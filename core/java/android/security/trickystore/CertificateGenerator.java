@@ -5,7 +5,9 @@ import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
-import android.os.Process;
+import android.hardware.security.keymint.KeyParameter;
+import android.hardware.security.keymint.Tag;
+import android.os.UserHandle;
 import android.util.Log;
 
 import com.android.internal.org.bouncycastle.asn1.ASN1Boolean;
@@ -37,6 +39,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
@@ -58,6 +61,7 @@ public final class CertificateGenerator {
     private static final String TAG = "CertificateGenerator";
     private static final int MAX_ATTESTATION_CHALLENGE_SIZE = 128;
     private static final BouncyCastleProvider BC_PROVIDER = new BouncyCastleProvider();
+    private static final SecureRandom SERIAL_RANDOM = new SecureRandom();
 
     public static final ASN1ObjectIdentifier ATTESTATION_OID =
         new ASN1ObjectIdentifier("1.3.6.1.4.1.11129.2.1.17");
@@ -86,6 +90,35 @@ public final class CertificateGenerator {
         public byte[] product;
         public byte[] manufacturer;
         public byte[] model;
+        /** DER AttestationApplicationId from keystore2; built locally when null. */
+        public byte[] attestationApplicationId;
+        private final java.util.TreeMap<Integer, ASN1Encodable> mUserAuthFields =
+                new java.util.TreeMap<>();
+
+        /** Records hardware-enforced user-auth authorizations; other tags are ignored. */
+        public void addUserAuthParameter(KeyParameter p) {
+            switch (p.tag) {
+                case Tag.NO_AUTH_REQUIRED:
+                    mUserAuthFields.put(503, DERNull.INSTANCE);
+                    break;
+                case Tag.USER_AUTH_TYPE:
+                    mUserAuthFields.put(504, new ASN1Integer(Integer.toUnsignedLong(
+                            p.value.getHardwareAuthenticatorType())));
+                    break;
+                case Tag.AUTH_TIMEOUT:
+                    mUserAuthFields.put(505, new ASN1Integer(
+                            Integer.toUnsignedLong(p.value.getInteger())));
+                    break;
+                case Tag.TRUSTED_USER_PRESENCE_REQUIRED:
+                    mUserAuthFields.put(507, DERNull.INSTANCE);
+                    break;
+                case Tag.TRUSTED_CONFIRMATION_REQUIRED:
+                    mUserAuthFields.put(508, DERNull.INSTANCE);
+                    break;
+                default:
+                    break;
+            }
+        }
 
         public String getEcCurveName() {
             if (ecCurveName != null) return ecCurveName;
@@ -184,7 +217,7 @@ public final class CertificateGenerator {
             int uid) throws Exception {
 
         BigInteger serial = params.certificateSerial != null ?
-            params.certificateSerial : BigInteger.ONE;
+            params.certificateSerial : generateRandomSerial();
         Date notBefore = params.certificateNotBefore != null ?
             params.certificateNotBefore : new Date();
         Date notAfter = params.certificateNotAfter != null ?
@@ -235,6 +268,16 @@ public final class CertificateGenerator {
         return result;
     }
 
+    /**
+     * Returns a fresh random positive serial for a generated leaf certificate.
+     * KeyMint issues a random serial per key; a fixed serial shared by every
+     * generated leaf would be a trivial cross-certificate fingerprint.
+     */
+    private static BigInteger generateRandomSerial() {
+        // Uniform 63-bit positive (odd) value, well within X.509 serial limits.
+        return new BigInteger(63, SERIAL_RANDOM).setBit(0);
+    }
+
     private static Extension buildAttestExtension(KeyGenParameters params, int securityLevel, int uid) {
         // Validate attestation challenge size (real TEE rejects oversized challenges)
         if (params.attestationChallenge != null &&
@@ -283,7 +326,7 @@ public final class CertificateGenerator {
                     tee.put(203, toIntegerSet(params.rsaOaepMgfDigest));
                 }
             }
-            tee.put(503, DERNull.INSTANCE);
+            tee.putAll(params.mUserAuthFields);
             tee.put(702, new ASN1Integer(0));
             tee.put(704, rootOfTrust);
             tee.put(705, new ASN1Integer(AttestationUtils.getOsVersion()));
@@ -306,16 +349,25 @@ public final class CertificateGenerator {
             tee.put(718, new ASN1Integer(patchLevels[1]));
             tee.put(719, new ASN1Integer(patchLevels[2]));
 
+            final int attestVersion = AttestationUtils.getAttestVersion();
             java.util.TreeMap<Integer, ASN1Encodable> sw = new java.util.TreeMap<>();
             sw.put(701, new ASN1Integer(System.currentTimeMillis()));
+            if (attestVersion >= 400) {
+                byte[] moduleHash = AttestationUtils.getModuleHash();
+                if (moduleHash != null) {
+                    sw.put(724, new DEROctetString(moduleHash));
+                }
+            }
             try {
-                sw.put(709, createApplicationId(uid, params.packages));
+                sw.put(709, params.attestationApplicationId != null
+                        ? new DEROctetString(params.attestationApplicationId)
+                        : createApplicationId(uid, params.packages));
             } catch (Throwable e) {
                 Log.w(TAG, "Failed to create application ID", e);
             }
 
             ASN1Encodable[] keyDescriptionElements = new ASN1Encodable[] {
-                new ASN1Integer(AttestationUtils.getAttestVersion()),
+                new ASN1Integer(attestVersion),
                 new ASN1Enumerated(securityLevel),
                 new ASN1Integer(AttestationUtils.getKeymasterVersion()),
                 new ASN1Enumerated(securityLevel),
@@ -386,7 +438,7 @@ public final class CertificateGenerator {
             throw new IllegalStateException("createApplicationId: PackageManager not found!");
         }
 
-        String[] packages = uid == Process.myUid() ? knownPackages : null;
+        String[] packages = knownPackages;
         if (packages == null || packages.length == 0) {
             packages = pm.getPackagesForUid(uid);
         }
@@ -401,7 +453,8 @@ public final class CertificateGenerator {
         for (String name : packages) {
             PackageInfo info;
             try {
-                info = pm.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES);
+                info = pm.getPackageInfoAsUser(name, PackageManager.GET_SIGNING_CERTIFICATES,
+                        UserHandle.getUserId(uid));
             } catch (PackageManager.NameNotFoundException e) {
                 Log.w(TAG, "Package not found: " + name);
                 continue;
