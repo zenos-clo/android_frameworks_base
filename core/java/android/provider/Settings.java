@@ -7150,6 +7150,24 @@ public final class Settings {
         public static final String VIBRATE_ON_DISCONNECT = "vibrate_on_disconnect";
 
         /**
+         * Whether to use minimal style for QS tiles
+         * @hide
+         */
+        public static final String QS_TILE_STYLE_MINIMAL = "qs_tile_style_minimal";
+
+        /**
+         * Whether to invert corner radii for minimal style QS tiles
+         * @hide
+         */
+        public static final String QS_TILE_STYLE_MINIMAL_INVERT = "qs_tile_style_minimal_invert";
+
+        /**
+         * Whether to use modified QS tile spacing for symmetry
+         * @hide
+         */
+        public static final String QS_USE_MODIFIED_TILE_SPACING = "qs_use_modified_tile_spacing";
+
+        /**
          * Whether to enable smart 5G mode
          * @hide
          */
@@ -7337,6 +7355,9 @@ public final class Settings {
             PRIVATE_SETTINGS.add(VIBRATE_ON_CONNECT);
             PRIVATE_SETTINGS.add(VIBRATE_ON_CALLWAITING);
             PRIVATE_SETTINGS.add(VIBRATE_ON_DISCONNECT);
+            PRIVATE_SETTINGS.add(QS_TILE_STYLE_MINIMAL);
+            PRIVATE_SETTINGS.add(QS_TILE_STYLE_MINIMAL_INVERT);
+            PRIVATE_SETTINGS.add(QS_USE_MODIFIED_TILE_SPACING);
         }
 
         /**

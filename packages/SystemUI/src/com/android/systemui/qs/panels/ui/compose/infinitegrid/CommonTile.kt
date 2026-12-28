@@ -479,6 +479,9 @@ object CommonTileDefaults {
         @ReadOnlyComposable
         get() = dimensionResource(id = R.dimen.common_tile_default_tile_height)
 
+    val TileColumnSpacing = 20.dp
+    val TileRowSpacing = 20.dp
+
     val ToggleTargetSize: Dp
         @Composable
         @ReadOnlyComposable
