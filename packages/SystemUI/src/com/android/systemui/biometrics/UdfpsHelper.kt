@@ -176,19 +176,12 @@ class UdfpsHelper(
     }
 
     fun setDimActive(active: Boolean) {
-        if (!isDimLayerAttached && !view.isAttachedToWindow) {
-            return
-        }
-        if (active) {
-            isDimActive = true
-            brightnessToAlpha()
-            view.visibility = View.VISIBLE
-            try {
-                windowManager.updateViewLayout(view, dimLayoutParams)
-            } catch (e: IllegalArgumentException) {
-                Log.e(TAG, "Failed to update dim layer visibility=$active", e)
-            }
-        }
+        // Dim layer is already configured and visible from addDimLayer() for
+        // the lifetime of the UDFPS overlay. Avoid calling updateViewLayout()
+        // on finger-down so WindowManager never disturbs Z-order or triggers
+        // brightness instability (GF_ERROR_BRIGHTNESS_NOT_STABILITY) during
+        // Goodix optical capture.
+        val _unused = active
     }
 
     fun removeDimLayer() {
